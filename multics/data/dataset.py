@@ -229,6 +229,7 @@ class PrecomputedLatentDataset(torch.utils.data.Dataset):
         grouping_cache_dir="outputs/grouping_cache",
         grouping_model_profile=(5, 6, 1.0, 3),
         allow_first_frame_latents=False,
+        lazy_existing_groups=False,
     ):
         metadata = pd.read_csv(metadata_path)
         self.num_players = int(num_players)
@@ -420,7 +421,14 @@ class PrecomputedLatentDataset(torch.utils.data.Dataset):
         )
         self.blank_prompt_emb = None
         self.debug_no_retry = debug_no_retry
-        if self.use_group_labels:
+        if self.use_group_labels and lazy_existing_groups:
+            values = self.metadata.get(self.group_path_column)
+            if values is None or values.isna().any() or not values.str.strip().all():
+                raise ValueError("Lazy grouping requires an explicit sidecar for every CSV row")
+            self.group_paths = [_resolve_path(self.base_path, value) for value in values]
+            self.grouping_sample_indices = range(self.n_rows)
+            self.prepared_group_rows = range(self.source_n_rows)
+        elif self.use_group_labels:
             from multics.grouping.prepare import prepare_dataset_groups
 
             prepare_dataset_groups(

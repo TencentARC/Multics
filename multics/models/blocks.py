@@ -299,11 +299,17 @@ class DiTBlock(nn.Module):
         win = local_end - attn_start
         win_k = cache["k"][:, attn_start:local_end].reshape(B, win, D)
         win_v = cache["v"][:, attn_start:local_end].reshape(B, win, D)
-        gq = start_frame + torch.arange(f, device=x.device)
-        gk = cached_global_start + torch.arange(attn_start, local_end, device=x.device)
-        mask = gk[None, :] // n_block <= gq[:, None] // n_block
-        if local_attn != -1:
-            mask = mask & (gq[:, None] - gk[None, :] < local_attn)
+        masks = kv_cache.get("action_constants")
+        if masks is not None and "temporal" in masks:
+            mask = masks["temporal"]
+        else:
+            gq = start_frame + torch.arange(f, device=x.device)
+            gk = cached_global_start + torch.arange(attn_start, local_end, device=x.device)
+            mask = gk[None, :] // n_block <= gq[:, None] // n_block
+            if local_attn != -1:
+                mask = mask & (gq[:, None] - gk[None, :] < local_attn)
+            if masks is not None:
+                masks["temporal"] = mask
         out = flash_attention(roped_q, win_k, win_v, num_heads=nh, mask=mask)
         return attn.o(out)
 
@@ -362,15 +368,21 @@ class DiTBlock(nn.Module):
         win = local_end - attn_start
         win_k = cache["k"][:, attn_start:local_end].reshape(B, win, D)
         win_v = cache["v"][:, attn_start:local_end].reshape(B, win, D)
-        gq = start_frame + torch.arange(f, device=x.device)
-        key_tok = cached_global_start + torch.arange(
-            attn_start, local_end, device=x.device
-        )
-        gk = key_tok // tokens_per_kbd_frame
-        frame_mask = gk[None, :] // n_block <= gq[:, None] // n_block
-        if local_attn != -1:
-            frame_mask = frame_mask & (gq[:, None] - gk[None, :] < local_attn)
-        mask = frame_mask.repeat_interleave(num_patches, dim=0)
+        masks = kv_cache.get("action_constants")
+        if masks is not None and "keyboard" in masks:
+            mask = masks["keyboard"]
+        else:
+            gq = start_frame + torch.arange(f, device=x.device)
+            key_tok = cached_global_start + torch.arange(
+                attn_start, local_end, device=x.device
+            )
+            gk = key_tok // tokens_per_kbd_frame
+            frame_mask = gk[None, :] // n_block <= gq[:, None] // n_block
+            if local_attn != -1:
+                frame_mask = frame_mask & (gq[:, None] - gk[None, :] < local_attn)
+            mask = frame_mask.repeat_interleave(num_patches, dim=0)
+            if masks is not None:
+                masks["keyboard"] = mask
         out = flash_attention(q, win_k, win_v, num_heads=nh, mask=mask)
         return attn.o(out)
 
@@ -598,7 +610,14 @@ class DiTBlock(nn.Module):
         camera_pose: Optional[torch.Tensor] = None,
         prebuilt_self_attn_block_mask=None,
         prebuilt_hier_tiled_layouts=None,
+        sgf_masks=None,
+        stream_kwargs=None,
     ):
+        if stream_kwargs is not None:
+            return self.causal_forward(
+                x, context, mouse_BPFD, keyboard_BPFD, t_mod, freqs,
+                loss_type, x_hub=x_hub, camera_pose=camera_pose, **stream_kwargs,
+            )
         has_seq = len(t_mod.shape) == 4
         chunk_dim = 2 if has_seq else 1
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
@@ -620,14 +639,13 @@ class DiTBlock(nn.Module):
         num_frames = keyboard_BPFD.shape[1]
         num_players = keyboard_BPFD.shape[0]
         num_patches = x.shape[1] // num_frames
-        block_mask, block_mask_mouse, block_mask_keyboard = self._get_action_masks(
-            num_frames,
-            num_patches,
-            num_players,
-            "diffusion_forcing",
-            x.device,
-            prebuilt_self_attn_block_mask=prebuilt_self_attn_block_mask,
-        )
+        if sgf_masks is None:
+            block_mask, block_mask_mouse, block_mask_keyboard = self._get_action_masks(
+                num_frames, num_patches, num_players, "diffusion_forcing", x.device,
+                prebuilt_self_attn_block_mask=prebuilt_self_attn_block_mask,
+            )
+        else:
+            block_mask, block_mask_mouse, block_mask_keyboard = sgf_masks
         x_in = x
         delta_q_bp, delta_o_bp, dq_agent = (None, None, None)
         input_x = modulate(self.norm1(x), shift_msa, scale_msa)
@@ -761,10 +779,14 @@ class DiTBlock(nn.Module):
         num_frames = keyboard_BPFD.shape[1]
         num_players = keyboard_BPFD.shape[0]
         num_patches = x.shape[1] // num_frames
-        start_frame = int(current_start) // max(int(num_players) * int(num_patches), 1)
+        parallel = kv_cache.get("player_parallel") if kv_cache else None
+        world_players = num_players if parallel is None else parallel.players
+        global_patches = num_patches if parallel is None else num_patches * parallel.shards
+        start_frame = int(current_start) // max(world_players * global_patches, 1)
+        group_frame = start_frame - (kv_cache.get("group_start", 0) if kv_cache else 0)
         self._hier_group_labels = group_labels
         self._hier_active_group = _slice_hier_active_group_for_cached_mask(
-            active_group, start_frame, num_frames
+            active_group, group_frame, num_frames
         )
         if membership is not None:
             mem = _squeeze_hier_batch(membership, 3, "membership")
@@ -774,13 +796,13 @@ class DiTBlock(nn.Module):
                 else None
             )
             if mem.shape[0] > num_frames:
-                self._hier_membership = mem[start_frame : start_frame + num_frames]
+                self._hier_membership = mem[group_frame : group_frame + num_frames]
                 self._hier_global_only = (
-                    None if go is None else go[start_frame : start_frame + num_frames]
+                    None if go is None else go[group_frame : group_frame + num_frames]
                 )
                 if active_group is None:
                     self._hier_active_group = mem[
-                        start_frame : start_frame + num_frames
+                        group_frame : group_frame + num_frames
                     ].any(dim=-1)
             else:
                 self._hier_membership = mem
@@ -788,9 +810,11 @@ class DiTBlock(nn.Module):
         else:
             self._hier_membership = None
             self._hier_global_only = None
-        block_mask, block_mask_mouse, block_mask_keyboard = self._get_action_masks(
-            num_frames, num_patches, num_players, "diffusion_forcing", x.device
-        )
+        block_mask = None
+        if kv_cache is None:
+            block_mask, block_mask_mouse, block_mask_keyboard = self._get_action_masks(
+                num_frames, num_patches, num_players, "diffusion_forcing", x.device
+            )
         input_x = modulate(self.norm1(x), shift_msa, scale_msa)
         input_x = rearrange(input_x, "(b p) l d -> b (p l) d", p=num_players)
         cam_tokens = self._build_camera_tokens(
@@ -802,14 +826,14 @@ class DiTBlock(nn.Module):
             include_hub=self._is_sparse_hub(),
         )
         if grid_sizes is not None:
-            bsz = grid_sizes.shape[0] // num_players
-            grid_sizes_bp = rearrange(grid_sizes, "(b p) c -> b p c", p=num_players)
+            bsz = grid_sizes.shape[0] // world_players
+            grid_sizes_bp = rearrange(grid_sizes, "(b p) c -> b p c", p=world_players)
             grid_sizes_repeated = torch.cat(
                 [
                     grid_sizes_bp[:, 0, :],
                     torch.full(
                         (bsz, 1),
-                        num_players,
+                        world_players,
                         dtype=grid_sizes.dtype,
                         device=grid_sizes.device,
                     ),
@@ -820,7 +844,7 @@ class DiTBlock(nn.Module):
             grid_sizes_repeated = None
         if seq_lens is not None:
             seq_lens_repeated = (
-                [sl * num_players for sl in seq_lens] if seq_lens is not None else None
+                [sl * world_players for sl in seq_lens] if seq_lens is not None else None
             )
         else:
             seq_lens_repeated = None
@@ -839,7 +863,7 @@ class DiTBlock(nn.Module):
             current_start=current_start,
             cache_start=cache_start,
             num_frames=num_frames,
-            num_players=num_players,
+            num_players=world_players,
             cam_tokens=cam_tokens,
             group_labels=group_labels,
             active_group=active_group,
@@ -857,24 +881,76 @@ class DiTBlock(nn.Module):
         x = self.gate(x, gate_msa, self_attn_out)
         if delta_o_bp is not None:
             x = x + delta_o_bp
-        x = x + self.cross_attn(self.norm3(x), context)
+        constants = kv_cache.get("action_constants") if kv_cache else None
+        graph = kv_cache.get("tail_graph") if kv_cache else None
+        text_kv = kv_cache.get("text_kv") if kv_cache else None
+        freqs_temporal = None if constants is None else constants.get("freqs")
+        if freqs_temporal is None:
+            freqs_temporal = precompute_freqs_cis(
+                x.shape[-1] // self.self_attn.num_heads,
+                end=start_frame + num_frames,
+                start=start_frame,
+                device=x.device,
+            ).unsqueeze(1)
+            if constants is not None:
+                constants["freqs"] = freqs_temporal
+        values = (
+            x,
+            context,
+            mouse_BPFD,
+            keyboard_BPFD,
+            shift_mlp,
+            scale_mlp,
+            gate_mlp,
+            freqs_temporal,
+        )
+        if graph is not None and graph.eligible(start_frame, kv_cache):
+            x = graph.replay(self, values, kv_cache, text_kv, start_frame)
+        else:
+            x = self._causal_tail(
+                *values,
+                kv_cache,
+                text_kv,
+                start_frame,
+                parallel is not None,
+                block_mask_mouse if kv_cache is None else None,
+                block_mask_keyboard if kv_cache is None else None,
+            )
+        return (x, x_hub)
+
+    def _causal_tail(
+        self,
+        x,
+        context,
+        mouse_BPFD,
+        keyboard_BPFD,
+        shift_mlp,
+        scale_mlp,
+        gate_mlp,
+        freqs_temporal,
+        kv_cache,
+        text_kv,
+        _start_frame_offset,
+        sharded,
+        block_mask_mouse=None,
+        block_mask_keyboard=None,
+    ):
+        num_frames = keyboard_BPFD.shape[1]
+        num_patches = x.shape[1] // num_frames
+        if text_kv is None:
+            x = x + self.cross_attn(self.norm3(x), context)
+        else:
+            x = x + self.cross_attn(self.norm3(x), context, text_kv=text_kv)
         input_x = modulate(self.norm2(x), shift_mlp, scale_mlp)
         input_x = torch.cat([input_x, mouse_BPFD], dim=-1)
         input_x = self.action_mlp(input_x)
         bp_dim = input_x.shape[0]
         spatial_tokens_per_frame = input_x.shape[1] // num_frames
         input_x = rearrange(input_x, "b (f l) d -> (b l) f d", f=num_frames)
-        n_heads = self.self_attn.num_heads
-        head_dim = input_x.shape[-1] // n_heads
-        _tpf_allp = num_patches * num_players
-        _start_frame_offset = current_start // _tpf_allp if _tpf_allp > 0 else 0
-        freqs_temporal = precompute_freqs_cis(
-            head_dim, end=_start_frame_offset + input_x.shape[1]
-        ).to(input_x.device)
-        freqs_temporal = freqs_temporal[
-            _start_frame_offset : _start_frame_offset + input_x.shape[1]
-        ]
-        freqs_temporal = freqs_temporal.unsqueeze(1)
+        if sharded:
+            # With P=1 rearrange can return a strided view instead of the
+            # serial path's contiguous copy. Match its linear kernel layout.
+            input_x = input_x.contiguous()
         if kv_cache is not None:
             action_temporal_attn_output = self._action_temporal_cached_attn(
                 self.action_temporal_attn,
@@ -916,7 +992,7 @@ class DiTBlock(nn.Module):
             )
         input_x = modulate(self.norm2(x), shift_mlp, scale_mlp)
         x = self.gate(x, gate_mlp, self.ffn(input_x))
-        return (x, x_hub)
+        return x
 
 
 class MLP(torch.nn.Module):

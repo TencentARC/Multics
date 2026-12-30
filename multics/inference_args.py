@@ -3,7 +3,7 @@ import os
 from .config import resolve_args
 
 
-def parse_args():
+def parse_args(argv=None):
     p = argparse.ArgumentParser(
         description="Multics hierarchical multi-player inference"
     )
@@ -185,7 +185,7 @@ def parse_args():
         help="Do not write per-player generated MP4s.",
     )
     p.add_argument("--grid_fps", type=int, default=20, help="FPS for written MP4s.")
-    args = resolve_args(p, "inference")
+    args = resolve_args(p, "inference", argv)
     if args.hier_group_format == "membership":
         infer_kernel = os.environ.get("WAN_HIER_INFER_KERNEL", "sdpa").strip().lower()
         if (

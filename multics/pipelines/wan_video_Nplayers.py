@@ -1097,6 +1097,10 @@ def model_fn_wan_video_causal(
     active_group: Optional[torch.Tensor] = None,
     membership: Optional[torch.Tensor] = None,
     global_only: Optional[torch.Tensor] = None,
+    action_start: int = 0,
+    camera_start: int = 0,
+    group_start: int = 0,
+    public_block_forward: bool = False,
     **kwargs,
 ):
     B, F = timestep.shape
@@ -1129,19 +1133,22 @@ def model_fn_wan_video_causal(
     camera_pose_block = None
     if camera_pose_full is not None:
         cam = camera_pose_full
-        end_frame = start_frame + f
+        camera_offset = start_frame - camera_start
+        end_frame = camera_offset + f
+        if camera_offset < 0:
+            raise ValueError("Camera window starts after the requested block")
         if cam.dim() == 3:
             if cam.shape[1] < end_frame:
                 raise ValueError(
                     f"camera_pose_full has {cam.shape[1]} latent frames, need up to {end_frame}"
                 )
-            camera_pose_block = cam[:, start_frame:end_frame, :]
+            camera_pose_block = cam[:, camera_offset:end_frame, :]
         elif cam.dim() == 4:
             if cam.shape[2] < end_frame:
                 raise ValueError(
                     f"camera_pose_full has {cam.shape[2]} latent frames, need up to {end_frame}"
                 )
-            camera_pose_block = cam[:, :, start_frame:end_frame, :]
+            camera_pose_block = cam[:, :, camera_offset:end_frame, :]
         else:
             raise ValueError(
                 f"camera_pose_full must be [P,F,C] or [B,P,F,C], got {tuple(cam.shape)}"
@@ -1159,8 +1166,9 @@ def model_fn_wan_video_causal(
     n_heads = dit.blocks[0].self_attn.num_heads
     assert keyboard.shape[-1] % n_heads == 0
     head_dim = keyboard.shape[-1] // n_heads
-    freqs_keyboard = precompute_freqs_cis(head_dim, end=keyboard.shape[1]).to(
-        keyboard.device
+    freqs_keyboard = precompute_freqs_cis(
+        head_dim, end=action_start + keyboard.shape[1], start=action_start,
+        device=keyboard.device,
     )
     freqs_keyboard = freqs_keyboard.unsqueeze(1)
     keyboard = rope_apply(keyboard, freqs_keyboard, n_heads)
@@ -1180,8 +1188,8 @@ def model_fn_wan_video_causal(
     for i in range(latent_frame_num):
         end_frame_id = (i + 1) * 12
         global_i = start_frame + i
-        src_start = (global_i - window_size + 1) * compression_ratio
-        src_end = (global_i + 1) * compression_ratio
+        src_start = (global_i - window_size + 1) * compression_ratio - action_start
+        src_end = (global_i + 1) * compression_ratio - action_start
         src_start = max(0, src_start)
         src_end = min(keyboard.shape[1], src_end)
         if src_end > src_start:
@@ -1214,6 +1222,23 @@ def model_fn_wan_video_causal(
         r=compression_ratio,
         win=window_size,
     )
+    # Keep noise, embeddings and the global time axis identical to the serial path.
+    parallel = kv_cache[0].get("player_parallel") if kv_cache else None
+    if parallel is not None:
+        if B != num_p or num_p != parallel.players or torch.is_grad_enabled():
+            raise ValueError("Player parallelism expects one no-grad scene")
+        local = parallel.local
+        x, t, t_mod, context = x[local], t[local], t_mod[local], context[local]
+        mouse_BPFD, keyboard_BPFD = mouse_BPFD[local], keyboard_BPFD[local]
+        if camera_pose_block is not None:
+            camera_pose_block = camera_pose_block[..., local, :, :]
+        # RoPE is built for all original player IDs, with a shared hub suffix.
+        span = f * h * w
+        first = parallel.player * span
+        freq_player = parallel.split_tokens(freqs[first:first + span].unsqueeze(0), f)
+        freqs = torch.cat((freq_player[0], freqs[num_p * span:]))
+        x = parallel.split_tokens(x, f)
+        mouse_BPFD = parallel.split_tokens(mouse_BPFD, f)
     kwargs = dict(grid_sizes=grid_sizes, seq_lens=seq_lens)
     tea_cache = None
     if tea_cache is not None:
@@ -1250,6 +1275,7 @@ def model_fn_wan_video_causal(
         )
         x_hub = torch.cat([x_local_hub, x_global_hub], dim=1)
         for block_index, block in enumerate(dit.blocks):
+            kv_cache[block_index]["group_start"] = group_start
             kwargs.update(
                 {
                     "kv_cache": kv_cache[block_index],
@@ -1258,6 +1284,21 @@ def model_fn_wan_video_causal(
                     "cache_start": cache_start,
                 }
             )
+            if public_block_forward:
+                x, x_hub = block(
+                    x, context, mouse_BPFD, keyboard_BPFD, t_mod, freqs,
+                    "diffusion_forcing", x_hub=x_hub,
+                    camera_pose=camera_pose_block,
+                    stream_kwargs=dict(
+                        group_labels=group_labels, active_group=active_group,
+                        membership=membership, global_only=global_only,
+                        grid_sizes=grid_sizes, seq_lens=seq_lens,
+                        kv_cache=kv_cache[block_index],
+                        crossattn_cache=crossattn_cache[block_index],
+                        current_start=current_start, cache_start=cache_start,
+                    ),
+                )
+                continue
             x, x_hub = block.causal_forward(
                 x,
                 context,
@@ -1277,5 +1318,7 @@ def model_fn_wan_video_causal(
         if tea_cache is not None:
             tea_cache.store(x)
     x = dit.head(x, t)
+    if parallel is not None and parallel.shards > 1:
+        return dit.unpatchify(parallel.gather_tokens(x, f), (f, h, w))
     x = dit.unpatchify(x, (f, h, w))
-    return x
+    return parallel.gather(x) if parallel is not None else x

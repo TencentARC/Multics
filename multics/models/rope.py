@@ -100,9 +100,12 @@ def precompute_freqs_cis_3d(dim: int, end: int = 1024, theta: float = 10000.0):
     return (f_freqs_cis, h_freqs_cis, w_freqs_cis)
 
 
-def precompute_freqs_cis(dim: int, end: int = 1024, theta: float = 10000.0):
-    freqs = 1.0 / theta ** (torch.arange(0, dim, 2)[: dim // 2].double() / dim)
-    freqs = torch.outer(torch.arange(end, device=freqs.device), freqs)
+def precompute_freqs_cis(
+    dim: int, end: int = 1024, theta: float = 10000.0, *, start: int = 0, device=None
+):
+    bands = torch.arange(0, dim, 2, dtype=torch.float64, device=device)[: dim // 2]
+    freqs = 1.0 / theta ** (bands / dim)
+    freqs = torch.outer(torch.arange(start, end, device=freqs.device), freqs)
     freqs_cis = torch.polar(torch.ones_like(freqs), freqs)
     return freqs_cis
 
@@ -141,7 +144,20 @@ def precompute_freqs_cis_4d_wan_rerope(
     freqs_t = freqs_t_old[:, -n_t_high:]
     freqs_h = precompute_freqs_cis(d_h, end, theta)
     freqs_w = precompute_freqs_cis(d_w, end, theta)
-    return {"t": freqs_t, "h": freqs_h, "w": freqs_w, "splits": splits, "d_a": d_a}
+    return {
+        "t": freqs_t, "h": freqs_h, "w": freqs_w, "splits": splits, "d_a": d_a,
+        "temporal_dim": d_t_old, "theta": theta,
+    }
+
+
+def temporal_freqs_4d(bands, start_frame, num_frames, device):
+    end = start_frame + num_frames
+    if end <= bands["t"].shape[0]:
+        return bands["t"][start_frame:end].to(device)
+    freqs = precompute_freqs_cis(
+        bands["temporal_dim"], end, bands["theta"], start=start_frame, device=device
+    )
+    return freqs[:, -bands["t"].shape[1]:]
 
 
 def _agent_freqs_cis_from_vertex(
@@ -171,7 +187,7 @@ def build_spatial_freqs_4d_single_player(
     """
     d_t, d_a, d_h, d_w = freqs_bands["splits"]
     n_t, n_h, n_w = (d_t // 2, d_h // 2, d_w // 2)
-    ft = freqs_bands["t"][start_frame : start_frame + f].to(device)
+    ft = temporal_freqs_4d(freqs_bands, start_frame, f, device)
     fh = freqs_bands["h"][:h].to(device)
     fw = freqs_bands["w"][:w].to(device)
     t_grid = ft.view(f, 1, 1, n_t).expand(f, h, w, n_t)
@@ -228,7 +244,7 @@ def build_hub_freqs_4d(
     n_t, n_a, n_h, n_w = (d_t // 2, d_a // 2, d_h // 2, d_w // 2)
     if device is None:
         device = freqs_bands["t"].device
-    ft = freqs_bands["t"][start_frame : start_frame + f].to(device)
+    ft = temporal_freqs_4d(freqs_bands, start_frame, f, device)
     t_grid = ft.repeat_interleave(num_hub_tokens, dim=0)
     identity = torch.ones(
         f * num_hub_tokens, n_a + n_h + n_w, device=device, dtype=torch.complex64

@@ -9,3 +9,11 @@ __pycache__/
 *.safetensors
 *.log
 .DS_Store
+.env
+.env.*
+!.env.example
+.ossutilconfig
+student.pt
+initialized.pt
+training.pt
+events.out.tfevents.*

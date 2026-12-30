@@ -37,7 +37,9 @@ https://github.com/user-attachments/assets/ba220953-b57f-47a5-bbb8-9b440b55ed11
 
 ## 📰 News
 
-- 🔥 \[2026/10\] [Paper](https://arxiv.org/pdf/2610.17201), training and inference code released.
+- 🔥 **[2026/12]** With [four-step distillation](docs/DISTILLATION.md) and [real-time inference](docs/REALTIME.md), Multics generates four synchronized views at **approximately 20 FPS on 8 GPUs**, at 640 × 352 per player.
+- 🔥 Multics has been accepted to **ICLR**!
+- 🔥 **[2026/10]** [Paper](https://arxiv.org/pdf/2610.17201), training and inference code released.
 
 ## 🚀 Get started
 
@@ -54,13 +56,34 @@ source .venv/bin/activate
 
 ### Model Weights
 
-Download the complete inference bundle from [TencentARC/Multics](https://huggingface.co/TencentARC/Multics), including the 4-player checkpoint, VAE, text encoder, and tokenizer:
+Download the inference bundle from [TencentARC/Multics](https://huggingface.co/TencentARC/Multics). It includes the four-player base checkpoint, four-step student adapter, VAE, text encoder and tokenizer.
 
 ```bash
 hf download TencentARC/Multics --local-dir models
 ```
 
+| Component | Availability |
+| --- | --- |
+| Four-player teacher and model configuration | [Checkpoint and hparams](https://huggingface.co/TencentARC/Multics/tree/main/multics/4players) in the base bundle |
+| Wan2.2 VAE for decoding | [VAE](https://huggingface.co/TencentARC/Multics/tree/main/Wan-AI/Wan2.2-TI2V-5B) in the base bundle |
+| Four-step student adapter | [Step 1000 · student.pt](https://huggingface.co/TencentARC/Multics/tree/main/multics/4players/distill/step001000) (5.95 MiB) in the same bundle |
+
+If you already have the base weights, download and verify just the student adapter.
+
+```bash
+hf download TencentARC/Multics --include 'multics/4players/distill/step001000/*' --local-dir models
+(cd models/multics/4players/distill/step001000 && sha256sum -c SHA256SUMS)
+```
+
+The [published checksums](https://huggingface.co/TencentARC/Multics/blob/main/SHA256SUMS) cover the base weights and adapter. Student inference checks the SHA-256 of the exact teacher file used for training.
+
 ### Inference
+
+| Path | Inputs | Sampling |
+| --- | --- | --- |
+| [Base model](#1-4-player-generation) | Multics checkpoint and raw or precomputed examples | 50 steps in the demo preset |
+| [Distilled student](#four-step-distillation) | Matching base checkpoint, student adapter and four-player precomputed clips | 4 steps per block |
+| [Real-time student](docs/REALTIME.md) | Same student and inputs, one node with 8 GPUs | 4 steps per block, 4 parallel players and 4 streaming decoders |
 
 #### 1. 4-player generation
 
@@ -129,9 +152,62 @@ NPROC_PER_NODE=8 bash scripts/train.sh \
 
 Set `NPROC_PER_NODE` to your GPU count. Training defaults are provided in [configs/train.yaml](configs/train.yaml).
 
+### Four-step distillation
+
+[Causal ODE initialization](docs/DISTILLATION.md#initialize-the-student) fits a rank-16 student adapter to a frozen Multics teacher. [Self Forcing training](docs/DISTILLATION.md#train) then updates the student and a separate critic. The student generates its own history. The training loss covers every generated position in a 165-frame window.
+
+#### Real-time inference
+
+After [downloading the weights](#model-weights), benchmark the published student on the five bundled four-player examples. Omit `--benchmark-only` and choose a fresh output directory to also export videos. See the [real-time guide](docs/REALTIME.md) for timing boundaries and hardware requirements.
+
+```bash
+BASE=models/multics/4players
+NPROC_PER_NODE=8 bash scripts/distill.sh infer --realtime --benchmark-only \
+  --checkpoint "$BASE/checkpoints/model.ckpt" --hparams "$BASE/hparams.yaml" \
+  --student "$BASE/distill/step001000/student.pt" --step 1000 \
+  --dataset_path asset/examples/4players --val-csv asset/examples/4players/metadata.csv \
+  --count 5 --run-dir outputs/realtime-benchmark
+```
+
+#### Reference results
+
+Multics achieved **approximately 20 synchronized FPS on 8 GPUs** across five evaluation scenes. Each scene contained 165 frames per player at 640 × 352. We used a rank-16 student trained for 1,000 updates and four denoising steps per block.
+
+We count one frame when all four views are ready. The reported rate is the total number of synchronized frames divided by the total generation time across the full clips, rounded to the nearest FPS. It includes decoding and transfer to CPU memory. See the [timing protocol](docs/REALTIME.md#how-to-read-the-results) for details. Results may vary with hardware, inputs and student weights.
+
+#### Train and infer
+
+Download the [base bundle](#model-weights) first. The first command uses four bundled clips for initialization. For [independent evaluation](docs/DISTILLATION.md#initialize-the-student), use training clips and keep their matches out of the test set. For the second command, set `DATA` to your precomputed dataset with disjoint training and validation matches. This single-node example uses a global batch of eight. See [the 16-worker reference configuration](docs/DISTILLATION.md#train) for the original batch size. To use the published adapter without training, go directly to the [generation example](docs/DISTILLATION.md#generate).
+
+```bash
+BASE=models/multics/4players
+EXAMPLES=asset/examples/4players
+NNODES=1 NPROC_PER_NODE=1 bash scripts/distill.sh init \
+  --checkpoint "$BASE/checkpoints/model.ckpt" --hparams "$BASE/hparams.yaml" \
+  --dataset_path "$EXAMPLES" --train-csv "$EXAMPLES/metadata.csv" \
+  --train-cases 1 2 3 4 --run-dir outputs/ode
+
+DATA=/path/to/precomputed
+NNODES=1 NPROC_PER_NODE=8 bash scripts/distill.sh train \
+  --checkpoint "$BASE/checkpoints/model.ckpt" --hparams "$BASE/hparams.yaml" \
+  --dataset_path "$DATA" --train-csv "$DATA/train.csv" --val-csv "$DATA/val.csv" \
+  --init-student outputs/ode/initialized.pt \
+  --student-steps 1000 --run-dir outputs/distill
+
+bash scripts/distill.sh infer \
+  --checkpoint "$BASE/checkpoints/model.ckpt" --hparams "$BASE/hparams.yaml" \
+  --student outputs/distill/checkpoints/step001000/student.pt \
+  --dataset_path asset/examples/4players --val-csv asset/examples/4players/metadata.csv \
+  --count 1 --run-dir outputs/distill-example
+```
+
+The example writes four player videos and a generated/reference grid. See the [distillation guide](docs/DISTILLATION.md) for data preparation, multi-node launch, resume, and cooperative inference. The original `train.py` and `inference.py` commands remain available for the base model.
+
 ## 🤗 Acknowledgements
 
 This project is built on [Wan](https://github.com/Wan-Video/Wan2.2) and [DiffSynth-Studio](https://github.com/modelscope/DiffSynth-Studio). We thank the authors for their open-source contributions.
+
+The distillation implementation draws on Self Forcing and the score-matching objectives used in SolarWM.
 
 We also thank the creators of [OpenCS2](https://huggingface.co/datasets/blanchon/opencs2_dataset) for making their dataset publicly available.
 

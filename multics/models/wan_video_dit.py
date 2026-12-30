@@ -433,6 +433,20 @@ class WanModel(torch.nn.Module):
         camera_pose: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        mode = kwargs.pop("training_mode", None)
+        if mode == "stream":
+            from ..pipelines.wan_video_Nplayers import model_fn_wan_video_causal
+            return model_fn_wan_video_causal(
+                self, x, timestep, context, mouse=mouse, keyboard=keyboard,
+                camera_pose_full=camera_pose, public_block_forward=True, **kwargs,
+            )
+        if mode == "sgf_score":
+            from ..distill.window import window_forward
+            return window_forward(
+                self, x, timestep, context, mouse=mouse, keyboard=keyboard,
+                camera_pose=camera_pose, **kwargs,
+            )
+        prepare_only = kwargs.pop("prepare_only", False)
         context = self.text_embedding(context)
         if self.has_image_input:
             x = torch.cat([x, y], dim=1)
@@ -614,6 +628,11 @@ class WanModel(torch.nn.Module):
             .reshape(1, f * self.num_global_hub_tokens, self.dim)
         )
         x_hub = torch.cat([x_local_hub, x_global_hub], dim=1)
+        if prepare_only:
+            return dict(x=x, context=context, mouse=mouse_BPFD,
+                        keyboard=keyboard_BPFD, t_mod=t_mod, t_head=t_head,
+                        freqs=freqs, hub=x_hub, shape=(f, h, w), labels=labels,
+                        active=active, membership=membership, global_only=global_only)
         for block in self.blocks:
             block._hier_group_labels = labels
             block._hier_active_group = active

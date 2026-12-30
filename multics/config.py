@@ -78,7 +78,7 @@ def derive_hier_budget(args, hparams=None):
                 )
 
 
-def resolve_args(parser, kind):
+def resolve_args(parser, kind, argv=None):
     default_config = ROOT / "configs" / f"{kind}.yaml"
     parser.add_argument("--config", default=str(default_config))
     parser.add_argument("--print-config", action="store_true")
@@ -97,7 +97,8 @@ def resolve_args(parser, kind):
     # Read config independently so required CLI paths may come from YAML.
     probe = argparse.ArgumentParser(add_help=False)
     probe.add_argument("--config", default=str(default_config))
-    config_path = probe.parse_known_args()[0].config
+    argv = sys.argv[1:] if argv is None else argv
+    config_path = probe.parse_known_args(argv)[0].config
     config = read_config(config_path)
     environment = config.pop("environment", {})
     for key, value in environment.items():
@@ -118,7 +119,7 @@ def resolve_args(parser, kind):
     # Required model/data paths are checked below, after --print-config.
     for action in parser._actions:
         action.required = False
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     for action in parser._actions:
         value = getattr(args, action.dest, None)
         if (
@@ -152,7 +153,7 @@ def resolve_args(parser, kind):
             if trained_players is not None:
                 explicit = "num_players" in config or any(
                     x.split("=")[0] in actions["num_players"].option_strings
-                    for x in sys.argv[1:]
+                    for x in argv
                 )
                 if not explicit:
                     args.num_players = trained_players
@@ -174,7 +175,7 @@ def resolve_args(parser, kind):
                     # Reject explicit conflicts, including explicit YAML architecture.
                     explicit = key in config or any(
                         x.split("=")[0] in actions[key].option_strings
-                        for x in sys.argv[1:]
+                        for x in argv
                     )
                     if explicit and getattr(args, key) != value:
                         raise ValueError(

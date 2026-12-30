@@ -507,7 +507,10 @@ class SelfAttention(nn.Module):
         use_membership = membership is not None
         membership_full = None
         global_only_full = None
-        if use_membership:
+        plan = kv_cache.get("inference_plan")
+        if plan is not None:
+            active = plan.active
+        elif use_membership:
             membership_full, global_only_full, active_full = (
                 _prepare_hier_membership_tensors(
                     membership,
@@ -536,11 +539,14 @@ class SelfAttention(nn.Module):
                 )
         hub_len = n_frames * K_total
         agent_len = s - hub_len
-        if agent_len <= 0 or agent_len % (P * n_frames) != 0:
+        parallel = kv_cache.get("player_parallel")
+        local_p = P if parallel is None else 1
+        if agent_len <= 0 or agent_len % (local_p * n_frames) != 0:
             raise ValueError(
                 f"hier_hub causal seq shape invalid: S={s}, hub_len={hub_len}, P={P}, n={n_frames}"
             )
-        L = agent_len // (P * n_frames)
+        local_L = agent_len // (local_p * n_frames)
+        L = local_L if parallel is None else local_L * parallel.shards
         n_block = int(self.num_frame_per_block)
         local_attn = int(self.local_attn_size)
         device = x.device
@@ -572,15 +578,19 @@ class SelfAttention(nn.Module):
         retention = local_attn + n_frames if local_attn != -1 else -1
         start_frame = current_start // max(P * L, 1)
         end_frame = start_frame + n_frames - 1
-        if use_membership:
+        group_start = int(kv_cache.get("group_start", 0))
+        if group_start % n_block:
+            raise ValueError("Group window must start at a latent block boundary")
+        group_frame = start_frame - group_start
+        if plan is None and use_membership:
             T_full = int(membership_full.shape[0])
-            if start_frame < 0 or start_frame + n_frames > T_full:
+            if group_frame < 0 or group_frame + n_frames > T_full:
                 raise ValueError(
                     f"hier_hub membership T={T_full} does not cover cached block [{start_frame},{start_frame + n_frames})"
                 )
-            mem_block = membership_full[start_frame : start_frame + n_frames]
-            go_block = global_only_full[start_frame : start_frame + n_frames]
-            active = active[start_frame : start_frame + n_frames]
+            mem_block = membership_full[group_frame : group_frame + n_frames]
+            go_block = global_only_full[group_frame : group_frame + n_frames]
+            active = active[group_frame : group_frame + n_frames]
             if n_frames > 1:
                 if not torch.equal(mem_block, mem_block[:1].expand_as(mem_block)):
                     raise ValueError(
@@ -591,9 +601,11 @@ class SelfAttention(nn.Module):
                         "hier_hub cached inference requires global_only constant inside each latent block"
                     )
         agent_k_cur = roped_k[:, :agent_len].reshape(
-            b, P, n_frames, L, n_heads, head_dim
+            b, local_p, n_frames, local_L, n_heads, head_dim
         )
-        agent_v_cur = v[:, :agent_len].reshape(b, P, n_frames, L, n_heads, head_dim)
+        agent_v_cur = v[:, :agent_len].reshape_as(agent_k_cur)
+        if parallel is not None:
+            agent_k_cur, agent_v_cur = parallel.gather_kv(agent_k_cur, agent_v_cur)
         local_k_cur = roped_k[:, local_start:global_start].reshape(
             b, n_frames, N, KL, n_heads, head_dim
         )
@@ -664,6 +676,14 @@ class SelfAttention(nn.Module):
                 KG,
             )
 
+        if plan is not None:
+            out = plan.attend(roped_q, kv_cache, direct_player)
+            return self.o(out.type_as(self.o.weight))
+
+        # Use the same block-aligned origin for cached key times, query times and membership.
+        start_frame = group_frame
+        end_frame -= group_start
+
         def cache_window(cache, tokens_per_frame):
             local_end = cache["local_end_index"].item()
             n_cached = local_end // tokens_per_frame if tokens_per_frame > 0 else 0
@@ -726,6 +746,8 @@ class SelfAttention(nn.Module):
         hier_infer_kernel = (
             os.environ.get("WAN_HIER_INFER_KERNEL", "sdpa").strip().lower()
         )
+        if parallel is not None and hier_infer_kernel != "sdpa":
+            raise ValueError("Player-sharded queries require SDPA")
         if hier_infer_kernel not in (
             "sdpa",
             "segmented",
@@ -794,13 +816,15 @@ class SelfAttention(nn.Module):
                 **membership_kernel_kwargs,
             )
             return self.o(out.type_as(self.o.weight))
-        q_agent_frames = start_frame + torch.arange(n_frames * L, device=device) // L
+        q_agent_frames = start_frame + torch.arange(n_frames * local_L, device=device) // local_L
         q_rel_agent_frames = (q_agent_frames - start_frame).long()
         player_outputs = []
-        for p_idx in range(P):
-            q0 = p_idx * n_frames * L
-            player_q = roped_q[:, q0 : q0 + n_frames * L].reshape(
-                b, n_frames * L, n_heads * head_dim
+        # Query indices are local. Masks, cached keys and hub reads stay global.
+        players = range(P) if parallel is None else (parallel.player,)
+        for local_idx, p_idx in enumerate(players):
+            q0 = local_idx * n_frames * local_L
+            player_q = roped_q[:, q0 : q0 + n_frames * local_L].reshape(
+                b, n_frames * local_L, n_heads * head_dim
             )
             if use_membership:
                 q_mem = membership_full[q_agent_frames, :, p_idx]
@@ -1068,15 +1092,21 @@ class CrossAttention(nn.Module):
             self.norm_k_img = RMSNorm(dim, eps=eps)
         self.attn = AttentionModule(self.num_heads)
 
-    def forward(self, x: torch.Tensor, y: torch.Tensor, mask=None):
+    def forward(self, x: torch.Tensor, y: torch.Tensor, mask=None, *, text_kv=None):
         if self.has_image_input:
             img = y[:, :257]
             ctx = y[:, 257:]
         else:
             ctx = y
         q = self.norm_q(self.q(x))
-        k = self.norm_k(self.k(ctx))
-        v = self.v(ctx)
+        if text_kv is not None and "kv" in text_kv:
+            k, v = text_kv["kv"]
+        else:
+            k = self.norm_k(self.k(ctx))
+            v = self.v(ctx)
+            if text_kv is not None:
+                assert not self.training and not torch.is_grad_enabled()
+                text_kv["kv"] = (k, v)
         x = self.attn(q, k, v, mask)
         if self.has_image_input:
             k_img = self.norm_k_img(self.k_img(img))
